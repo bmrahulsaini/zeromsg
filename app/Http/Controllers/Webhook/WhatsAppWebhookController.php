@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Webhook;
 
 use App\Http\Controllers\Controller;
+use App\Jobs\ProcessWhatsAppWebhook;
 use App\Services\WhatsApp\WebhookHandler;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -30,15 +31,19 @@ class WhatsAppWebhookController extends Controller
     public function handle(Request $request, WebhookHandler $handler, ?string $tenant_token = null): JsonResponse
     {
 
-        if (! $handler->isValidSignature($request, $tenant_token)) {
+        $signatureSource = $handler->matchSignature($request, $tenant_token);
+
+        if ($signatureSource === null) {
             \Illuminate\Support\Facades\Log::warning('WhatsApp Webhook signature verification failed', [
-                'tenant_token' => $tenant_token,
+                'tenant_token' => WebhookHandler::maskToken($tenant_token),
                 'signature_header' => $request->header('X-Hub-Signature-256'),
             ]);
             return response()->json(['error' => 'Invalid signature'], 403);
         }
 
-        $handler->handle($request->all());
+        $restrictToTenantId = $signatureSource === WebhookHandler::GLOBAL_SIGNATURE ? null : $signatureSource;
+
+        ProcessWhatsAppWebhook::dispatch($request->all(), $tenant_token, $restrictToTenantId);
 
         return response()->json(['status' => 'ok']);
     }

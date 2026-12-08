@@ -9,6 +9,7 @@ use App\Models\SystemNotification;
 use App\Models\Tenant;
 use App\Models\WhatsappAccount;
 use App\Models\WhatsappChat;
+use App\Models\WhatsappMessage;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -16,6 +17,12 @@ use Illuminate\Support\Facades\Mail;
 
 class WebhookHandler
 {
+    public const GLOBAL_SIGNATURE = 'global';
+
+    protected ?int $currentAutomationId = null;
+
+    protected ?int $restrictToTenantId = null;
+
     /**
      * Verify a webhook subscription request from Meta.
      *
@@ -29,7 +36,7 @@ class WebhookHandler
         if ($tenantToken) {
             $tenant = Tenant::where('webhook_token', $tenantToken)->first();
             if (! $tenant) {
-                Log::warning('Webhook verification failed: Invalid tenant token', ['tenant_token' => $tenantToken]);
+                Log::warning('Webhook verification failed: Invalid tenant token', ['tenant_token' => self::maskToken($tenantToken)]);
 
                 return ['verified' => false, 'challenge' => null];
             }
@@ -43,56 +50,70 @@ class WebhookHandler
     }
 
     /**
-     * Validate the webhook signature from Meta.
+     * Determine which secret signed the webhook: GLOBAL_SIGNATURE, the signing tenant's id, or null when invalid.
      */
-    public function isValidSignature(Request $request, ?string $tenantToken = null): bool
+    public function matchSignature(Request $request, ?string $tenantToken = null): int|string|null
     {
         $signature = $request->header('X-Hub-Signature-256');
 
         if (! $signature) {
-            return false;
+            return null;
         }
 
-        $appSecret = null;
+        $body = $request->getContent();
+        $globalSecret = config('whatsapp.app_secret');
 
-        if ($tenantToken) {
-            $tenant = Tenant::where('webhook_token', $tenantToken)->first();
-            if ($tenant) {
-                $account = $tenant->whatsappAccounts()->whereNotNull('app_secret')->first();
-                if ($account) {
-                    $appSecret = $account->app_secret;
+        if ($globalSecret && $this->signatureMatches($body, $signature, $globalSecret)) {
+            return self::GLOBAL_SIGNATURE;
+        }
+
+        $tenant = $tenantToken ? Tenant::where('webhook_token', $tenantToken)->first() : null;
+        $tenantSecrets = collect();
+
+        if ($tenant) {
+            $tenantSecrets = $tenant->whatsappAccounts()
+                ->whereNotNull('app_secret')
+                ->pluck('app_secret')
+                ->filter()
+                ->unique();
+
+            foreach ($tenantSecrets as $tenantSecret) {
+                if ($this->signatureMatches($body, $signature, $tenantSecret)) {
+                    return $tenant->id;
                 }
             }
         }
 
-        if (! $appSecret) {
-            $appSecret = config('whatsapp.app_secret');
-        }
-
-        if (! $appSecret) {
+        if (! $globalSecret && $tenantSecrets->isEmpty()) {
             Log::error('WhatsApp app secret not configured');
 
-            return false;
+            return null;
         }
 
-        $expectedSignature = 'sha256='.hash_hmac('sha256', $request->getContent(), $appSecret);
+        Log::warning('WhatsApp Webhook signature mismatch');
 
-        $match = hash_equals($expectedSignature, $signature);
+        return null;
+    }
 
-        if (! $match) {
-            Log::warning('WhatsApp Webhook signature mismatch');
-        }
+    protected function signatureMatches(string $body, string $signature, string $secret): bool
+    {
+        return hash_equals('sha256='.hash_hmac('sha256', $body, $secret), $signature);
+    }
 
-        return $match;
+    public static function maskToken(?string $token): ?string
+    {
+        return $token === null ? null : substr($token, 0, 6).'…';
     }
 
     /**
-     * Process incoming webhook payload.
+     * Process incoming webhook payload, limited to one tenant's data when $restrictToTenantId is set.
      *
      * @param  array<string, mixed>  $payload
      */
-    public function handle(array $payload): void
+    public function handle(array $payload, ?int $restrictToTenantId = null): void
     {
+        $this->restrictToTenantId = $restrictToTenantId;
+
         $entries = $payload['entry'] ?? [];
 
         foreach ($entries as $entry) {
@@ -113,6 +134,37 @@ class WebhookHandler
     }
 
     /**
+     * Find the account for a phone_number_id, limited to the signing tenant when the payload was tenant-signed.
+     */
+    protected function resolveAccount(string $phoneNumberId): ?WhatsappAccount
+    {
+        $accounts = WhatsappAccount::where('phone_number_id', $phoneNumberId)
+            ->when($this->restrictToTenantId, fn ($query, $tenantId) => $query->where('tenant_id', $tenantId))
+            ->orderBy('id')
+            ->get();
+
+        if ($accounts->isEmpty()) {
+            if ($this->restrictToTenantId) {
+                Log::warning('Skipping webhook entry for a phone number outside the signing tenant', [
+                    'tenant_id' => $this->restrictToTenantId,
+                    'phone_number_id' => $phoneNumberId,
+                ]);
+            }
+
+            return null;
+        }
+
+        if ($accounts->count() > 1) {
+            Log::warning('Multiple WhatsApp accounts share a phone_number_id; using the oldest', [
+                'phone_number_id' => $phoneNumberId,
+                'account_ids' => $accounts->pluck('id')->all(),
+            ]);
+        }
+
+        return $accounts->first();
+    }
+
+    /**
      * Process new incoming messages from customer.
      *
      * @param  array<string, mixed>  $value
@@ -126,7 +178,7 @@ class WebhookHandler
             return;
         }
 
-        $account = WhatsappAccount::where('phone_number_id', $phoneNumberId)->first();
+        $account = $this->resolveAccount($phoneNumberId);
         if (! $account) {
             return;
         }
@@ -190,9 +242,10 @@ class WebhookHandler
                 $body = "[Unsupported Message: {$type}]";
             }
 
-            $chat->messages()->updateOrCreate(
+            $inboundMessage = WhatsappMessage::createOrFirst(
                 ['meta_message_id' => $msgId],
                 [
+                    'whatsapp_chat_id' => $chat->id,
                     'direction' => 'inbound',
                     'message_type' => $type,
                     'body' => $body,
@@ -201,10 +254,22 @@ class WebhookHandler
                 ]
             );
 
+            if (! $inboundMessage->wasRecentlyCreated) {
+                Log::debug('Skipping duplicate inbound WhatsApp message', ['meta_message_id' => $msgId]);
+
+                continue;
+            }
+
             $chat->update(['last_message_at' => now()]);
 
-            // Process Automation Flows
-            $this->processAutomationFlows($tenant, $customerPhone, $body, $account);
+            try {
+                $this->processAutomationFlows($tenant, $customerPhone, $body, $account);
+            } catch (\Throwable $e) {
+                Log::warning('Automation processing failed for inbound message', [
+                    'meta_message_id' => $msgId,
+                    'error' => $e->getMessage(),
+                ]);
+            }
 
             // Dispatch outgoing webhooks for the tenant if configured
             $activeWebhooks = $tenant->outgoingWebhooks()->where('is_active', true)->get();
@@ -254,16 +319,40 @@ class WebhookHandler
             }
 
             // Update campaign recipient status if applicable
-            $recipient = CampaignRecipient::where('whatsapp_message_id', $messageId)->first();
+            $recipient = CampaignRecipient::where('whatsapp_message_id', $messageId)
+                ->when($this->restrictToTenantId, fn ($query, $tenantId) => $query->whereHas(
+                    'campaign',
+                    fn ($campaign) => $campaign->where('tenant_id', $tenantId)
+                ))
+                ->first();
 
-            if ($recipient) {
+            if (! $recipient && $this->restrictToTenantId && CampaignRecipient::where('whatsapp_message_id', $messageId)->exists()) {
+                Log::warning('Skipping campaign status update for a message outside the signing tenant', [
+                    'tenant_id' => $this->restrictToTenantId,
+                    'meta_message_id' => $messageId,
+                ]);
+            }
+
+            if ($recipient && $recipient->status !== $statusValue) {
                 $this->updateRecipientStatus($recipient, $statusValue, $timestamp);
             }
 
             // Update inbox/chat message status (covers inbox, API, and automation messages)
-            $chatMessage = \App\Models\WhatsappMessage::where('meta_message_id', $messageId)->first();
+            $chatMessage = WhatsappMessage::where('meta_message_id', $messageId)
+                ->when($this->restrictToTenantId, fn ($query, $tenantId) => $query->whereHas(
+                    'chat.whatsappAccount',
+                    fn ($account) => $account->where('tenant_id', $tenantId)
+                ))
+                ->first();
 
-            if ($chatMessage) {
+            if (! $chatMessage && $this->restrictToTenantId && WhatsappMessage::where('meta_message_id', $messageId)->exists()) {
+                Log::warning('Skipping inbox status update for a message outside the signing tenant', [
+                    'tenant_id' => $this->restrictToTenantId,
+                    'meta_message_id' => $messageId,
+                ]);
+            }
+
+            if ($chatMessage && $chatMessage->status !== $statusValue) {
                 $newStatus = match ($statusValue) {
                     'sent' => 'sent',
                     'delivered' => 'delivered',
@@ -383,6 +472,8 @@ class WebhookHandler
         $flows = $tenant->automationFlows()->where('is_active', true)->get();
 
         foreach ($flows as $flow) {
+            $this->currentAutomationId = $flow->id;
+
             // Verify if the incoming message matches the flow's trigger keyword
             $triggerKeyword = trim($flow->trigger_keyword ?? '*');
             $matchType = $flow->trigger_match_type ?? 'contains';
@@ -497,17 +588,35 @@ class WebhookHandler
 
     protected function executeSingleAction($action, $tenant, $customerPhone, string $messageText, $account, callable $replaceVariables): void
     {
+        try {
+            $this->performAction($action, $tenant, $customerPhone, $messageText, $account, $replaceVariables);
+        } catch (\Throwable $e) {
+            Log::warning('Automation action failed', [
+                'action_type' => $action['type'] ?? null,
+                'automation_id' => $this->currentAutomationId,
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    protected function performAction($action, $tenant, $customerPhone, string $messageText, $account, callable $replaceVariables): void
+    {
         $actionType = $action['type'] ?? '';
 
         if ($actionType === 'send_message' && ! empty($action['text'])) {
+            if (empty($account->access_token) || empty($account->phone_number_id)) {
+                \Log::warning('Skipping automation send_message: account is missing access_token or phone_number_id', [
+                    'whatsapp_account_id' => $account->id,
+                ]);
+
+                return;
+            }
+
             try {
                 $processedText = $replaceVariables($action['text']);
-                $api = new WhatsAppCloudApi([
-                    'waba_id' => $account->waba_id,
-                    'phone_number_id' => $account->phone_number_id,
-                    'access_token' => $account->access_token,
-                ]);
-                $api->sendTextMessage($customerPhone, $processedText);
+                $response = app(WhatsAppCloudApi::class)
+                    ->withToken($account->access_token)
+                    ->sendTextMessage($account->phone_number_id, $customerPhone, $processedText);
 
                 $chat = WhatsappChat::where('tenant_id', $tenant->id)
                     ->where('customer_phone', $customerPhone)
@@ -515,7 +624,7 @@ class WebhookHandler
 
                 if ($chat) {
                     $chat->messages()->create([
-                        'meta_message_id' => 'auto_'.bin2hex(random_bytes(10)),
+                        'meta_message_id' => $response->json('messages.0.id'),
                         'direction' => 'outbound',
                         'message_type' => 'text',
                         'body' => $processedText,
@@ -524,7 +633,7 @@ class WebhookHandler
                     ]);
                     $chat->update(['last_message_at' => now()]);
                 }
-            } catch (\Exception $e) {
+            } catch (\Throwable $e) {
                 \Log::error('Failed to send automation flow response: '.$e->getMessage());
             }
         } elseif ($actionType === 'add_to_group' && ! empty($action['group_id'])) {
@@ -547,7 +656,7 @@ class WebhookHandler
                     Mail::raw($emailText, function ($message) use ($emailTo, $subject) {
                         $message->to($emailTo)->subject($subject);
                     });
-                } catch (\Exception $e) {
+                } catch (\Throwable $e) {
                     \Log::error('Failed to send automation email: '.$e->getMessage());
                 }
             }
@@ -562,7 +671,7 @@ class WebhookHandler
                     ])->send($method, $url, [
                         'body' => $bodyPayload,
                     ]);
-                } catch (\Exception $e) {
+                } catch (\Throwable $e) {
                     \Log::error('Automation HTTP Request failed: '.$e->getMessage());
                 }
             }
@@ -705,7 +814,7 @@ class WebhookHandler
             return;
         }
 
-        $account = WhatsappAccount::where('phone_number_id', $phoneNumberId)->first();
+        $account = $this->resolveAccount($phoneNumberId);
         if (! $account) {
             return;
         }
