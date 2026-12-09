@@ -140,28 +140,28 @@ test('message template correctly maps named parameters in getBodyParameters', fu
         'tenant_id' => $this->tenant->id,
         'whatsapp_account_id' => $this->account->id,
         'name' => 'student_attendance',
-        'language' => 'ar',
+        'language' => 'en',
         'category' => 'UTILITY',
         'status' => 'approved',
         'components' => [
             [
                 'type' => 'BODY',
-                'text' => 'تحية طيبة لولي أمر الطالب/ة {{student_name}} بتاريخ {{session_date}} كان {{attendance_status}}',
+                'text' => 'Dear parent/guardian of {{student_name}}, on {{session_date}} your child was marked {{attendance_status}}',
             ],
             [
                 'type' => 'FOOTER',
-                'text' => 'زاد إدو',
+                'text' => 'Zad Edu',
             ],
         ],
     ]);
 
-    $values = ['عبدالمجيد صابر', '2026-05-30', 'حاضر'];
+    $values = ['Abdulmajeed Saber', '2026-05-30', 'Present'];
     $mapped = $template->getBodyParameters($values);
 
     expect($mapped)->toBe([
         [
             'type' => 'text',
-            'text' => 'عبدالمجيد صابر',
+            'text' => 'Abdulmajeed Saber',
             'parameter_name' => 'student_name',
         ],
         [
@@ -171,7 +171,7 @@ test('message template correctly maps named parameters in getBodyParameters', fu
         ],
         [
             'type' => 'text',
-            'text' => 'حاضر',
+            'text' => 'Present',
             'parameter_name' => 'attendance_status',
         ],
     ]);
