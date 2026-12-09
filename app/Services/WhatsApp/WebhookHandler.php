@@ -442,8 +442,8 @@ class WebhookHandler
             if ($campaign->failed_count > 0) {
                 SystemNotification::create([
                     'tenant_id' => $campaign->tenant_id,
-                    'title' => 'فشل جزئي أو كلي في إرسال الحملة',
-                    'message' => "اكتملت الحملة \"{$campaign->name}\" مع فشل إرسال {$campaign->failed_count} رسالة من أصل {$campaign->total_recipients}.",
+                    'title' => 'Campaign delivery failed for some or all recipients',
+                    'message' => "Campaign \"{$campaign->name}\" completed, but {$campaign->failed_count} of {$campaign->total_recipients} messages failed to send.",
                     'type' => 'error',
                 ]);
             }
@@ -687,7 +687,7 @@ class WebhookHandler
                     'meta_message_id' => 'system_'.bin2hex(random_bytes(10)),
                     'direction' => 'outbound',
                     'message_type' => 'text',
-                    'body' => '[إجراء تلقائي] تم تحويل المحادثة لوكيل في: '.$agentName,
+                    'body' => '[Automated action] Conversation assigned to agent: '.$agentName,
                     'sent_at' => now(),
                     'status' => 'read',
                 ]);
@@ -826,8 +826,8 @@ class WebhookHandler
 
         if (in_array($newRating, ['YELLOW', 'RED'])) {
             $type = $newRating === 'RED' ? 'error' : 'warning';
-            $arTitle = $newRating === 'RED' ? 'حرج: انخفاض جودة الرقم إلى الأحمر' : 'تنبيه: انخفاض جودة الرقم إلى الأصفر';
-            $arMessage = "انخفضت جودة الرقم الخاص بك ({$account->phone_number}) من {$oldRating} إلى {$newRating}. يرجى التحقق من شكاوى العملاء لتجنب حظر الرقم.";
+            $arTitle = $newRating === 'RED' ? 'Critical: Phone number quality dropped to Red' : 'Warning: Phone number quality dropped to Yellow';
+            $arMessage = "The quality rating of your phone number ({$account->phone_number}) dropped from {$oldRating} to {$newRating}. Please review customer complaints to avoid the number being blocked.";
 
             SystemNotification::create([
                 'tenant_id' => $account->tenant_id,

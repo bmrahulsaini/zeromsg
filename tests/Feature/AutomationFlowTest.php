@@ -120,7 +120,7 @@ test('client can save advanced automation flow nodes', function () {
                         'id' => 'start',
                         'type' => 'startNode',
                         'position' => ['x' => 120, 'y' => 160],
-                        'data' => ['title' => 'البداية'],
+                        'data' => ['title' => 'Start'],
                     ],
                 ],
                 'edges' => [],

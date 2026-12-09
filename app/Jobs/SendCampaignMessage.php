@@ -146,8 +146,8 @@ class SendCampaignMessage implements ShouldQueue
             if ($campaign->failed_count > 0) {
                 SystemNotification::create([
                     'tenant_id' => $campaign->tenant_id,
-                    'title' => 'فشل جزئي أو كلي في إرسال الحملة',
-                    'message' => "اكتملت الحملة \"{$campaign->name}\" مع فشل إرسال {$campaign->failed_count} رسالة من أصل {$campaign->total_recipients}.",
+                    'title' => 'Campaign delivery failed for some or all recipients',
+                    'message' => "Campaign \"{$campaign->name}\" completed, but {$campaign->failed_count} of {$campaign->total_recipients} messages failed to send.",
                     'type' => 'error',
                 ]);
             }

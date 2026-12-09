@@ -127,7 +127,7 @@ test('campaign completed with failures creates a system notification', function 
 
     $this->assertDatabaseHas('system_notifications', [
         'tenant_id' => $this->tenant->id,
-        'title' => 'فشل جزئي أو كلي في إرسال الحملة',
+        'title' => 'Campaign delivery failed for some or all recipients',
         'type' => 'error',
     ]);
 
@@ -164,7 +164,7 @@ test('meta phone number quality webhook update to yellow or red triggers alert n
 
     $this->assertDatabaseHas('system_notifications', [
         'tenant_id' => $this->tenant->id,
-        'title' => 'حرج: انخفاض جودة الرقم إلى الأحمر',
+        'title' => 'Critical: Phone number quality dropped to Red',
         'type' => 'error',
     ]);
 });
